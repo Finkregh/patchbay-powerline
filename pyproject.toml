@@ -1,0 +1,11 @@
+[project]
+name = "patchbay-powerline"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[project.entry-points."patchbay.collectors"]
+powerline = "patchbay_powerline:collector"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
