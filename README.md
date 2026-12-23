@@ -9,14 +9,25 @@ The probe serves a JSON snapshot at `GET /adapters` (default
 discovered through the `patchbay.collectors` entry-point group:
 
 - Entry point: `patchbay.collectors` → `powerline = patchbay_powerline:collector`
+- Collector declares `kind = "cable"`, `title = "Powerline"`, `contract_version = 2`.
 - Devices: one `switch`-role device per adapter named `plc-<lowercase-mac>`,
-  with one synthetic `plc` interface and one `eth` interface.
+  with one synthetic `plc` interface and the configured Ethernet ports
+  (`eth` by default, or `eth0`, `eth1`, … from the probe's `eth_ports`).
 - Links: measured pairs as `source="powerline"` links between `plc` interfaces.
-- Placements: when `POWERLINE_AUTO_PLACE` is not disabled, the collector may
-  attach the far-side adapter's `eth` interface to the switch port where the
-  probe interface's MAC was learned. A `declared` placement always wins.
-- Prunes/refreshes only its own `source="powerline"` rows, guarded on a
-  non-empty adapter listing.
+  When `POWERLINE_AUTO_PLACE` is not disabled, the far-side adapter's single
+  Ethernet port is also linked to the switch port where the probe interface's
+  MAC was learned. A Settings cable wins on its own.
+- Pass-throughs: `db.save_passthroughs` gets one row per measured pair where
+  both adapters have exactly one peer and one Ethernet port; `[]` when none.
+  Adapters with several Ethernet ports are not placed yet.
+- Prunes/refreshes only its own rows, guarded on a non-empty adapter listing.
+
+The probe reads optional JSON config (`--config` or `POWERLINE_CONFIG`,
+default `/etc/powerline-probe.json`) mapping adapter MACs to Ethernet ports:
+
+```json
+{"eth_ports": {"BC:F2:AF:D3:78:0F": ["eth0", "eth1", "eth2"]}}
+```
 
 Install into the same environment as patchbay, for example:
 

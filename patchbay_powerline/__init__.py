@@ -22,6 +22,33 @@ IFACE = "plc"
 ETH_IFACE = "eth"
 
 
+def _eth_ports(adapter: dict) -> list[str]:
+    """Configured Ethernet ports of an adapter, defaulting to one `eth`."""
+    raw = adapter.get("eth_ports")
+    if isinstance(raw, list):
+        ports: list[str] = []
+        for port in raw:
+            if isinstance(port, str) and port.strip() and port.strip() not in ports:
+                ports.append(port.strip())
+        if ports:
+            return ports
+    return [ETH_IFACE]
+
+
+def _speed_bps(adapter: dict) -> int:
+    """The adapter's negotiated powerline PHY rate in bit/s: the faster of
+    its transmit and receive rates (probe reports each in Mbit/s), or 0 when
+    it is unpaired/offline so a stale speed is cleared."""
+    rates = []
+    for key in ("tx_rate", "rx_rate"):
+        try:
+            value = float(adapter.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if value > 0:
+            rates.append(value)
+    return int(max(rates) * 1_000_000) if rates else 0
+
 def _url() -> str:
     return (os.environ.get("POWERLINE_URL") or DEFAULT_URL).rstrip("/")
 
@@ -51,19 +78,6 @@ def _local_adapter(payload: dict, names: dict[str, str]) -> str:
     return next(iter(matches)) if len(matches) == 1 else ""
 
 
-def _declared_placement(conn: sqlite3.Connection,
-                        names: dict[str, str]) -> bool:
-    adapter_names = sorted(set(names.values()))
-    if not adapter_names:
-        return False
-    marks = ",".join("?" * len(adapter_names))
-    return conn.execute(
-        f"SELECT 1 FROM links WHERE source = 'declared' AND "
-        f"((a_device IN ({marks}) AND lower(a_interface) = ?) OR "
-        f" (b_device IN ({marks}) AND lower(b_interface) = ?)) LIMIT 1",
-        (*adapter_names, ETH_IFACE, *adapter_names, ETH_IFACE)).fetchone() is not None
-
-
 def _auto_placement(conn: sqlite3.Connection, payload: dict,
                     names: dict[str, str]) -> dict[str, str] | None:
     """Derive where the far-side adapter is plugged in, without operator input.
@@ -72,12 +86,10 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
     probing host sits; the FDB row for the probe interface's MAC names the
     upstream port. The collector then attaches the *other* (far-side) adapter
     to that port; normalize puts the entities learned on that port behind the
-    local adapter. An operator-declared placement link always wins.
+    local adapter. A Settings cable wins over this link on its own.
     """
     if (os.environ.get("POWERLINE_AUTO_PLACE", "1").strip().lower()
             in ("0", "false", "off", "no")):
-        return None
-    if _declared_placement(conn, names):
         return None
     iface_mac = _mac(payload.get("interface_mac"))
     if not iface_mac:
@@ -131,6 +143,9 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
 
 class PowerlineCollector:
     name = NAME
+    kind = "cable"
+    title = "Powerline"
+    contract_version = 2
 
     def configured(self, settings: Any) -> bool:
         return bool(_url())
@@ -149,12 +164,15 @@ class PowerlineCollector:
 
         db.save_raw(conn, source=NAME, endpoint="adapters", payload=payload)
         seen: dict[str, str] = {}
+        eth_ports: dict[str, list[str]] = {}
         for adapter in adapters:
             mac = _mac(adapter.get("mac"))
             if not mac:
                 continue
             name = _device_name(mac)
             seen[mac] = name
+            ports = _eth_ports(adapter)
+            eth_ports[mac] = ports
             online = adapter.get("online")
             status = "up" if online is not False else "down"
             chipset = str(adapter.get("chipset") or "").strip()
@@ -168,12 +186,14 @@ class PowerlineCollector:
             db.upsert_interface(
                 conn, device_id=dev_id, name=IFACE, source=NAME,
                 mac=mac, oper_status=status,
+                speed_bps=_speed_bps(adapter),
                 description=f"powerline {adapter.get('role') or 'adapter'}",
             )
-            db.upsert_interface(
-                conn, device_id=dev_id, name=ETH_IFACE, source=NAME,
-                oper_status=status, description="powerline ethernet",
-            )
+            for port in ports:
+                db.upsert_interface(
+                    conn, device_id=dev_id, name=port, source=NAME,
+                    oper_status=status, description="powerline ethernet",
+                )
 
         # Own rows only: retire forgotten adapters and refresh our links after
         # a successful non-empty adapter listing.
@@ -197,29 +217,49 @@ class PowerlineCollector:
                     pass
             placement = _auto_placement(conn, payload, seen)
             conn.execute("DELETE FROM links WHERE source = ?", (NAME,))
+            peers: dict[str, set[str]] = {}
             for link in links:
-                a = seen.get(_mac(link.get("a_mac")))
-                b = seen.get(_mac(link.get("b_mac")))
+                a_mac, b_mac = _mac(link.get("a_mac")), _mac(link.get("b_mac"))
+                a = seen.get(a_mac)
+                b = seen.get(b_mac)
                 if not a or not b or a == b:
                     continue
                 db.upsert_link(conn, a_device=a, a_interface=IFACE,
                                b_device=b, b_interface=IFACE, source=NAME)
+                peers.setdefault(a_mac, set()).add(b_mac)
+                peers.setdefault(b_mac, set()).add(a_mac)
             if placement:
-                db.upsert_link(
-                    conn,
-                    a_device=seen[placement["far"]], a_interface=ETH_IFACE,
-                    b_device=placement["port_device"],
-                    b_interface=placement["port_interface"],
-                    source=NAME,
-                )
-            local_mac = _local_adapter(payload, seen)
-            iface_mac = _mac(payload.get("interface_mac"))
-            if (iface_mac and local_mac in seen
-                    and (placement or _declared_placement(conn, seen))):
-                db.upsert_endpoint(
-                    conn, mac=iface_mac, source=NAME,
-                    device=seen[local_mac], interface=ETH_IFACE,
-                )
+                far_eth = eth_ports.get(placement["far"], [ETH_IFACE])
+                if len(far_eth) == 1:
+                    db.upsert_link(
+                        conn,
+                        a_device=seen[placement["far"]], a_interface=far_eth[0],
+                        b_device=placement["port_device"],
+                        b_interface=placement["port_interface"],
+                        source=NAME,
+                    )
+                else:
+                    placement = None
+        else:
+            peers = {}
+
+        # Pass-throughs: one row for each measured pair where both adapters
+        # have exactly one peer and one Ethernet port. More than one eth port
+        # has no single end yet, so leave it unplaced (core places neither).
+        passthroughs: list[tuple[str, str, str, str]] = []
+        for a_mac in sorted(peers):
+            for b_mac in sorted(peers[a_mac]):
+                if a_mac >= b_mac:
+                    continue
+                if len(peers[a_mac]) != 1 or len(peers[b_mac]) != 1:
+                    continue
+                a_eth = eth_ports.get(a_mac, [ETH_IFACE])
+                b_eth = eth_ports.get(b_mac, [ETH_IFACE])
+                if len(a_eth) != 1 or len(b_eth) != 1:
+                    continue
+                passthroughs.append(
+                    (seen[a_mac], a_eth[0], seen[b_mac], b_eth[0]))
+        db.save_passthroughs(conn, source=NAME, rows=passthroughs)
 
         summary = f"{len(seen)} adapters, {len(links)} links"
         if adapters and placement:
