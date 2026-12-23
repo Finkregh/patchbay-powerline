@@ -9,7 +9,6 @@ pairs. No patchbay core changes are required: discovery is through the
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from typing import Any
 
@@ -67,14 +66,11 @@ def _url(settings: Any = None) -> str:
     configured = _settings_values(settings).get("url")
     if isinstance(configured, str) and configured.strip():
         return configured.strip().rstrip("/")
-    return (os.environ.get("POWERLINE_URL") or DEFAULT_URL).rstrip("/")
+    return DEFAULT_URL.rstrip("/")
 
 def _auto_place(settings: Any = None) -> bool:
-    values = _settings_values(settings)
-    if isinstance(values.get("auto_place"), bool):
-        return bool(values["auto_place"])
-    return (os.environ.get("POWERLINE_AUTO_PLACE", "1").strip().lower()
-            not in ("0", "false", "off", "no"))
+    value = _settings_values(settings).get("auto_place")
+    return value if isinstance(value, bool) else True
 
 
 def _device_name(mac: str) -> str:

@@ -11,9 +11,7 @@ The probe serves a JSON snapshot at `GET /adapters` (default
 - Entry point: `patchbay.collectors` → `powerline = patchbay_powerline:collector`
 - Collector declares `kind = "cable"`, `title = "Powerline"`, `contract_version = 3`.
 - Settings on **Settings > Sources**: the probe address (`url`, default
-  `http://127.0.0.1:8129`) and `auto_place`. For standalone/legacy use the
-  `POWERLINE_URL` and `POWERLINE_AUTO_PLACE` environment variables still work
-  when the plugin is used without declared settings.
+  `http://127.0.0.1:8129`) and `auto_place`.
 - Devices: one `switch`-role device per adapter named `plc-<lowercase-mac>`,
   with one synthetic `plc` interface and the configured Ethernet ports
   (`eth` by default, or `eth0`, `eth1`, … from the probe's `eth_ports`).
