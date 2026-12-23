@@ -1,11 +1,15 @@
-# Test-only derived image: adds the out-of-tree patchbay-powerline collector.
-ARG BASE=ghcr.io/dsmorgan/patchbay:latest
-FROM ${BASE}
+# patchbay's image with the out-of-tree patchbay-powerline collector.
+#
+# PATCHBAY_VERSION picks the release (0.50.0 is the first release with the
+# plugin contract this collector uses). To build on another image, set
+# PATCHBAY_IMAGE instead.
+ARG PATCHBAY_VERSION=0.50.0
+ARG PATCHBAY_IMAGE=ghcr.io/dsmorgan/patchbay:${PATCHBAY_VERSION}
+FROM ${PATCHBAY_IMAGE}
 USER root
-COPY patchbay_powerline /app/.venv/lib/python3.13/site-packages/patchbay_powerline
-RUN mkdir -p /app/.venv/lib/python3.13/site-packages/patchbay_powerline-0.1.0.dist-info \
- && printf 'Metadata-Version: 2.1\nName: patchbay-powerline\nVersion: 0.1.0\n' \
-      > /app/.venv/lib/python3.13/site-packages/patchbay_powerline-0.1.0.dist-info/METADATA \
- && printf '[patchbay.collectors]\npowerline = patchbay_powerline:collector\n' \
-      > /app/.venv/lib/python3.13/site-packages/patchbay_powerline-0.1.0.dist-info/entry_points.txt
+COPY . /tmp/plugin
+# keep every library that patchbay uses at the version it was tested with
+RUN uv pip freeze --python /app/.venv/bin/python | grep -v '^patchbay' > /tmp/pins.txt
+RUN uv pip install --python /app/.venv/bin/python --no-cache --constraints /tmp/pins.txt \
+    /tmp/plugin && rm -rf /tmp/plugin /tmp/pins.txt
 USER 10001:10001

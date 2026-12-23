@@ -13,8 +13,9 @@ import os
 import sqlite3
 from typing import Any
 
-from patchbay import db, limits
-from patchbay.collectors import register
+from patchbay import db, limits  # pyright: ignore[reportMissingImports]
+from patchbay.collectors import register  # pyright: ignore[reportMissingImports]
+from patchbay.plugin_settings import Address, Switch  # pyright: ignore[reportMissingImports]
 
 NAME = "powerline"
 DEFAULT_URL = "http://127.0.0.1:8129"
@@ -36,9 +37,10 @@ def _eth_ports(adapter: dict) -> list[str]:
 
 
 def _speed_bps(adapter: dict) -> int:
-    """The adapter's negotiated powerline PHY rate in bit/s: the faster of
-    its transmit and receive rates (probe reports each in Mbit/s), or 0 when
-    it is unpaired/offline so a stale speed is cleared."""
+    """The adapter's powerline PHY rate in bit/s: the slower of its transmit
+    and receive rates when both are known (probe reports each in Mbit/s), or
+    the one direction that is present, or 0 when it is unpaired/offline so a
+    stale speed is cleared."""
     rates = []
     for key in ("tx_rate", "rx_rate"):
         try:
@@ -47,10 +49,32 @@ def _speed_bps(adapter: dict) -> int:
             value = 0
         if value > 0:
             rates.append(value)
-    return int(max(rates) * 1_000_000) if rates else 0
+    if not rates:
+        return 0
+    return int((min(rates) if len(rates) > 1 else rates[0]) * 1_000_000)
 
-def _url() -> str:
+def _settings_values(settings: Any) -> Any:
+    getter = getattr(settings, "values_for", None)
+    if not callable(getter):
+        return {}
+    try:
+        values = getter(NAME) or {}
+    except Exception:
+        return {}
+    return values if hasattr(values, "get") else {}
+
+def _url(settings: Any = None) -> str:
+    configured = _settings_values(settings).get("url")
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip().rstrip("/")
     return (os.environ.get("POWERLINE_URL") or DEFAULT_URL).rstrip("/")
+
+def _auto_place(settings: Any = None) -> bool:
+    values = _settings_values(settings)
+    if isinstance(values.get("auto_place"), bool):
+        return bool(values["auto_place"])
+    return (os.environ.get("POWERLINE_AUTO_PLACE", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
 
 
 def _device_name(mac: str) -> str:
@@ -79,7 +103,7 @@ def _local_adapter(payload: dict, names: dict[str, str]) -> str:
 
 
 def _auto_placement(conn: sqlite3.Connection, payload: dict,
-                    names: dict[str, str]) -> dict[str, str] | None:
+                    names: dict[str, str], settings: Any = None) -> dict[str, str] | None:
     """Derive where the far-side adapter is plugged in, without operator input.
 
     BDA in the probe's QCA station records names the adapter behind which the
@@ -88,8 +112,7 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
     to that port; normalize puts the entities learned on that port behind the
     local adapter. A Settings cable wins over this link on its own.
     """
-    if (os.environ.get("POWERLINE_AUTO_PLACE", "1").strip().lower()
-            in ("0", "false", "off", "no")):
+    if not _auto_place(settings):
         return None
     iface_mac = _mac(payload.get("interface_mac"))
     if not iface_mac:
@@ -145,20 +168,35 @@ class PowerlineCollector:
     name = NAME
     kind = "cable"
     title = "Powerline"
-    contract_version = 2
+    contract_version = 3
+    settings_fields = (
+        Address("url", "Probe address", default=DEFAULT_URL,
+                example="http://127.0.0.1:8129",
+                help="HTTP address of the host powerline probe."),
+        Switch("auto_place", "Auto-place far adapter", default=True,
+               help="Link the far adapter's Ethernet port to the switch port "
+                    "the probe is behind."),
+    )
 
     def configured(self, settings: Any) -> bool:
-        return bool(_url())
+        return bool(_url(settings))
 
-    def collect(self, settings: Any, conn: sqlite3.Connection) -> str:
-        # Fetch first: the caller's transaction takes SQLite's write lock at
-        # the first write.
+    def _read(self, settings: Any) -> dict:
         with limits.poll_client(settings, NAME, timeout=20) as client:
-            r = client.get(f"{_url()}/adapters")
+            r = client.get(f"{_url(settings)}/adapters")
             r.raise_for_status()
             payload = r.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("adapters"), list):
             raise RuntimeError("powerline probe returned no adapters list")
+        return payload
+
+    def test_connection(self, settings: Any) -> None:
+        self._read(settings)
+
+    def collect(self, settings: Any, conn: sqlite3.Connection) -> str:
+        # Fetch first: the caller's transaction takes SQLite's write lock at
+        # the first write.
+        payload = self._read(settings)
         adapters = [a for a in payload["adapters"] if isinstance(a, dict) and a.get("mac")]
         links = [l for l in payload.get("links") or [] if isinstance(l, dict)]
 
@@ -211,11 +249,11 @@ class PowerlineCollector:
                 conn.execute("DELETE FROM devices WHERE name = ?", (old,))
             if gone:
                 try:
-                    from patchbay.normalize import forget_links
+                    from patchbay.normalize import forget_links  # pyright: ignore[reportMissingImports]
                     forget_links(conn, gone)
                 except Exception:
                     pass
-            placement = _auto_placement(conn, payload, seen)
+            placement = _auto_placement(conn, payload, seen, settings)
             conn.execute("DELETE FROM links WHERE source = ?", (NAME,))
             peers: dict[str, set[str]] = {}
             for link in links:
