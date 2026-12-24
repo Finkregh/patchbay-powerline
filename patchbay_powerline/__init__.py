@@ -171,7 +171,7 @@ class PowerlineCollector:
     name = NAME
     kind = "cable"
     title = "Powerline"
-    contract_version = 3
+    contract_version = 4
     settings_fields = (
         Address("url", "Probe address", default=DEFAULT_URL,
                 example="http://127.0.0.1:8129",
