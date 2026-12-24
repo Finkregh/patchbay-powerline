@@ -12,9 +12,16 @@ The probe serves a JSON snapshot at `GET /adapters` (default
 - Collector declares `kind = "cable"`, `title = "Powerline"`, `contract_version = 3`.
 - Settings on **Settings > Sources**: the probe address (`url`, default
   `http://127.0.0.1:8129`) and `auto_place`.
-- Devices: one `switch`-role device per adapter named `plc-<lowercase-mac>`,
-  with one synthetic `plc` interface and the configured Ethernet ports
-  (`eth` by default, or `eth0`, `eth1`, … from the probe's `eth_ports`).
+- Devices: one `switch`-role device per adapter named `plc--<lowercase-mac-with-hyphens>`, e.g. `plc--bc-f2-af-dd-62-43`,
+  with one synthetic `plc` interface and the hardware/configured Ethernet ports
+  (`eth` for one port, `eth0`, `eth1`, … for several). The probe's
+  `eth_ports`/`eth_links` drive each port's up/down state and retire stale
+  Ethernet interfaces; configured names are honored when their count matches
+  hardware.
+- Identity: the probe’s `identity` block supplies product model (`model`),
+  firmware (`os`), hardware family/type and build metadata; `network` carries
+  NID/SNID/TEI/role/CCo/access/neighbor-network membership details; and
+  `switching` carries `CM_BRG_INFO` bridge TEI plus bridged MAC list.
   The `plc` port's `speed_bps` is the slower of `tx_rate` and `rx_rate` when
   both are reported, so slow-link checks use the slower direction.
 - Links: measured pairs as `source="powerline"` links between `plc` interfaces.

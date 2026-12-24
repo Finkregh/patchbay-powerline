@@ -74,11 +74,18 @@ def _auto_place(settings: Any = None) -> bool:
 
 
 def _device_name(mac: str) -> str:
-    return f"plc-{mac.strip().lower()}"
+    return f"plc--{mac.strip().lower().replace(':', '-')}"
 
 
 def _mac(value: Any) -> str:
     return str(value or "").strip().lower()
+
+
+def _port_links(adapter: dict) -> dict[str, bool]:
+    raw = adapter.get("eth_links")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(name): bool(up) for name, up in raw.items()}
 
 
 def _local_adapter(payload: dict, names: dict[str, str]) -> str:
@@ -199,6 +206,8 @@ class PowerlineCollector:
         db.save_raw(conn, source=NAME, endpoint="adapters", payload=payload)
         seen: dict[str, str] = {}
         eth_ports: dict[str, list[str]] = {}
+        bridge_rows: list[dict[str, Any]] = []
+        bridge_unread: list[str] = []
         for adapter in adapters:
             mac = _mac(adapter.get("mac"))
             if not mac:
@@ -207,15 +216,21 @@ class PowerlineCollector:
             seen[mac] = name
             ports = _eth_ports(adapter)
             eth_ports[mac] = ports
+            links_state = _port_links(adapter)
             online = adapter.get("online")
             status = "up" if online is not False else "down"
             chipset = str(adapter.get("chipset") or "").strip()
             vendor = "Qualcomm" if chipset.lower() == "qualcomm" else (chipset or None)
-            model = (adapter.get("model") or adapter.get("firmware") or None)
+            identity = adapter.get("identity")
+            if not isinstance(identity, dict):
+                identity = {}
+            model = str(identity.get("model") or adapter.get("model") or "").strip() or None
+            firmware = str(identity.get("firmware") or adapter.get("firmware") or "").strip() or None
+            if model is None:
+                model = str(adapter.get("firmware") or "").strip() or None
             dev_id = db.upsert_device(
                 conn, name=name, source=NAME, role="switch", status=status,
-                vendor=vendor, model=model,
-                os=adapter.get("firmware") or None,
+                vendor=vendor, model=model, os=firmware,
             )
             db.upsert_interface(
                 conn, device_id=dev_id, name=IFACE, source=NAME,
@@ -224,10 +239,44 @@ class PowerlineCollector:
                 description=f"powerline {adapter.get('role') or 'adapter'}",
             )
             for port in ports:
+                port_status = status
+                if status != "down" and port in links_state:
+                    port_status = "up" if links_state[port] else "down"
                 db.upsert_interface(
                     conn, device_id=dev_id, name=port, source=NAME,
-                    oper_status=status, description="powerline ethernet",
+                    oper_status=port_status, description="powerline ethernet",
                 )
+            keep = {IFACE, *ports}
+            stale = [
+                row[0] for row in conn.execute(
+                    "SELECT name FROM interfaces WHERE device_id = ? "
+                    "AND librenms_seen IS NULL", (dev_id,))
+                if row[0] not in keep
+            ]
+            for old in stale:
+                conn.execute(
+                    "DELETE FROM interfaces WHERE device_id = ? AND name = ?",
+                    (dev_id, old),
+                )
+            switching = adapter.get("switching")
+            if isinstance(switching, dict) and "bridging" in switching:
+                bridged = [m for m in switching.get("bridged_macs") or []
+                           if isinstance(m, str) and m]
+                linked = [p for p in ports if links_state.get(p)]
+                target: str | None = None
+                if len(ports) == 1 and links_state.get(ports[0], True):
+                    target = ports[0]
+                elif len(linked) == 1:
+                    target = linked[0]
+                if target:
+                    for bridged_mac in bridged:
+                        bridge_rows.append({
+                            "device": name,
+                            "interface": target,
+                            "mac": bridged_mac,
+                        })
+            else:
+                bridge_unread.append(name)
 
         # Own rows only: retire forgotten adapters and refresh our links after
         # a successful non-empty adapter listing.
@@ -294,6 +343,9 @@ class PowerlineCollector:
                 passthroughs.append(
                     (seen[a_mac], a_eth[0], seen[b_mac], b_eth[0]))
         db.save_passthroughs(conn, source=NAME, rows=passthroughs)
+        if hasattr(db, "save_mac_table"):
+            db.save_mac_table(conn, source=NAME, rows=bridge_rows,
+                              unread=bridge_unread)
 
         summary = f"{len(seen)} adapters, {len(links)} links"
         if adapters and placement:
