@@ -116,8 +116,8 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
     local adapter. A Settings cable wins over this link on its own.
 
     The read-only queries below touch patchbay's links/fdb/devices/interfaces
-    tables directly because 0.51.0 has no collector-contract helper for
-    reading placement evidence; keep them isolated here until one exists.
+    tables directly because the collector contract has no helper for reading
+    placement evidence; keep them isolated here until one exists.
     """
     if not _auto_place(settings):
         return None
@@ -231,7 +231,7 @@ class PowerlineCollector:
     name = NAME
     kind = "cable"
     title = "Powerline"
-    contract_version = 4
+    contract_version = 5
     settings_fields = (
         Address("url", "Probe address", default=DEFAULT_URL,
                 example="http://127.0.0.1:8129",
@@ -304,10 +304,10 @@ class PowerlineCollector:
                     conn, device_id=dev_id, name=port, source=NAME,
                     oper_status=port_status, description="powerline ethernet",
                 )
-            # Retire old plugin-owned Ethernet ports; `plc` is not in the
-            # `eth` namespace and LibreNMS-reported ports stay.
+            # Every port we report is written above; retire any previously
+            # listed port that we no longer report (LibreNMS-owned ports stay).
             db.retire_interfaces(conn, source=NAME, device=name,
-                                 prefix="eth", keep=ports)
+                                 keep=sorted([IFACE, *ports]))
 
         # Own rows only: retire forgotten adapters and refresh our links after
         # a successful non-empty adapter listing.
@@ -316,9 +316,7 @@ class PowerlineCollector:
             names = set(seen.values())
             db.retire_devices(conn, source=NAME, keep=sorted(names))
             placement = _auto_placement(conn, payload, seen, settings)
-            # No 0.51 helper replaces a source's links. Current pairs below
-            # are refreshed with upsert_link; links we stop reporting expire
-            # after patchbay's 2-hour link TTL.
+            link_rows: list[tuple[str, str, str, str]] = []
             peers: dict[str, set[str]] = {}
             for link in links:
                 a_mac, b_mac = _mac(link.get("a_mac")), _mac(link.get("b_mac"))
@@ -326,22 +324,19 @@ class PowerlineCollector:
                 b = seen.get(b_mac)
                 if not a or not b or a == b:
                     continue
-                db.upsert_link(conn, a_device=a, a_interface=IFACE,
-                               b_device=b, b_interface=IFACE, source=NAME)
+                link_rows.append((a, IFACE, b, IFACE))
                 peers.setdefault(a_mac, set()).add(b_mac)
                 peers.setdefault(b_mac, set()).add(a_mac)
             if placement:
                 far_eth = eth_ports.get(placement["far"], [ETH_IFACE])
                 if len(far_eth) == 1:
-                    db.upsert_link(
-                        conn,
-                        a_device=seen[placement["far"]], a_interface=far_eth[0],
-                        b_device=placement["port_device"],
-                        b_interface=placement["port_interface"],
-                        source=NAME,
-                    )
+                    link_rows.append((
+                        seen[placement["far"]], far_eth[0],
+                        placement["port_device"], placement["port_interface"],
+                    ))
                 else:
                     placement = None
+            db.save_links(conn, source=NAME, rows=link_rows)
         else:
             peers = {}
 
