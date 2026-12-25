@@ -1,9 +1,9 @@
 # patchbay's image with the out-of-tree patchbay-powerline collector.
 #
-# PATCHBAY_VERSION picks the release (0.50.0 is the first release with the
-# plugin contract this collector uses). To build on another image, set
-# PATCHBAY_IMAGE instead.
-ARG PATCHBAY_VERSION=0.50.0
+# PATCHBAY_VERSION picks the release (0.51.0 is the first release with the
+# plugin contract version 4 this collector uses). To build on another image,
+# set PATCHBAY_IMAGE instead.
+ARG PATCHBAY_VERSION=0.51.0
 ARG PATCHBAY_IMAGE=ghcr.io/dsmorgan/patchbay:${PATCHBAY_VERSION}
 FROM ${PATCHBAY_IMAGE}
 USER root

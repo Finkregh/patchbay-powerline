@@ -4,12 +4,16 @@
 
 Out-of-tree patchbay collector for a host powerline probe.
 
+Requires **patchbay >= 0.51.0**: this plugin declares contract version 4, so
+upgrade patchbay first, then install/upgrade the plugin. patchbay 0.51.0 and
+later refuse older plugin contracts; version 4 plugins do not load on 0.50.0.
+
 The probe serves a JSON snapshot at `GET /adapters` (default
 `http://127.0.0.1:8129`). The collector is discovered through the
 `patchbay.collectors` entry-point group:
 
 - Entry point: `patchbay.collectors` → `powerline = patchbay_powerline:collector`
-- Collector declares `kind = "cable"`, `title = "Powerline"`, `contract_version = 3`.
+- Collector declares `kind = "cable"`, `title = "Powerline"`, `contract_version = 4`.
 - Settings on **Settings > Sources**: the probe address (`url`, default
   `http://127.0.0.1:8129`) and `auto_place`.
 - Devices: one `switch`-role device per adapter named `plc--<lowercase-mac-with-hyphens>`, e.g. `plc--bc-f2-af-dd-62-43`,
@@ -37,7 +41,17 @@ The probe serves a JSON snapshot at `GET /adapters` (default
 - Pass-throughs: `db.save_passthroughs` gets one row per measured pair where
   both adapters have exactly one peer and one Ethernet port; `[]` when none.
   Adapters with several Ethernet ports are not placed yet.
-- Prunes/refreshes only its own rows, guarded on a non-empty adapter listing.
+- Prunes/refreshes only its own rows, guarded on a non-empty adapter listing:
+  forgotten adapters use `db.retire_devices`, stale `eth*` ports use
+  `db.retire_interfaces`, and old fdb rows are cleared via `db.save_mac_table`.
+  No raw SQL writes to patchbay tables remain.
+- Links are refreshed with `db.upsert_link`; because 0.51.0 has no helper to
+  replace a source's link set, links that stop being reported expire after
+  patchbay's 2-hour link TTL instead of being manually deleted.
+- `_auto_placement` makes isolated read-only queries against `links`, `fdb`,
+  `devices` and `interfaces` to score candidate switch ports. Those tables are
+  not part of the 0.51.0 plugin contract; this is kept isolated until a read
+  helper exists.
 
 The probe reads optional JSON config (`--config` or `POWERLINE_CONFIG`,
 default `/etc/powerline-probe.json`) mapping adapter MACs to Ethernet ports:
@@ -52,7 +66,7 @@ Install into the same environment as patchbay, for example:
 pip install .
 ```
 
-Build a test image from the published patchbay 0.50.0 release image (override
+Build a test image from the published patchbay 0.51.0 release image (override
 `PATCHBAY_VERSION`/`PATCHBAY_IMAGE` to use another release):
 
 ```bash

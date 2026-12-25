@@ -114,6 +114,10 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
     upstream port. The collector then attaches the *other* (far-side) adapter
     to that port; normalize puts the entities learned on that port behind the
     local adapter. A Settings cable wins over this link on its own.
+
+    The read-only queries below touch patchbay's links/fdb/devices/interfaces
+    tables directly because 0.51.0 has no collector-contract helper for
+    reading placement evidence; keep them isolated here until one exists.
     """
     if not _auto_place(settings):
         return None
@@ -300,40 +304,21 @@ class PowerlineCollector:
                     conn, device_id=dev_id, name=port, source=NAME,
                     oper_status=port_status, description="powerline ethernet",
                 )
-            keep = {IFACE, *ports}
-            stale = [
-                row[0] for row in conn.execute(
-                    "SELECT name FROM interfaces WHERE device_id = ? "
-                    "AND librenms_seen IS NULL", (dev_id,))
-                if row[0] not in keep
-            ]
-            for old in stale:
-                conn.execute(
-                    "DELETE FROM interfaces WHERE device_id = ? AND name = ?",
-                    (dev_id, old),
-                )
+            # Retire old plugin-owned Ethernet ports; `plc` is not in the
+            # `eth` namespace and LibreNMS-reported ports stay.
+            db.retire_interfaces(conn, source=NAME, device=name,
+                                 prefix="eth", keep=ports)
 
         # Own rows only: retire forgotten adapters and refresh our links after
         # a successful non-empty adapter listing.
         placement: dict[str, str] | None = None
         if adapters:
             names = set(seen.values())
-            gone = [r[0] for r in conn.execute(
-                "SELECT name FROM devices WHERE source = ?", (NAME,))
-                if r[0] not in names]
-            for old in gone:
-                conn.execute(
-                    "DELETE FROM interfaces WHERE device_id IN "
-                    "(SELECT id FROM devices WHERE name = ?)", (old,))
-                conn.execute("DELETE FROM devices WHERE name = ?", (old,))
-            if gone:
-                try:
-                    from patchbay.normalize import forget_links  # pyright: ignore[reportMissingImports]
-                    forget_links(conn, gone)
-                except Exception:
-                    pass
+            db.retire_devices(conn, source=NAME, keep=sorted(names))
             placement = _auto_placement(conn, payload, seen, settings)
-            conn.execute("DELETE FROM links WHERE source = ?", (NAME,))
+            # No 0.51 helper replaces a source's links. Current pairs below
+            # are refreshed with upsert_link; links we stop reporting expire
+            # after patchbay's 2-hour link TTL.
             peers: dict[str, set[str]] = {}
             for link in links:
                 a_mac, b_mac = _mac(link.get("a_mac")), _mac(link.get("b_mac"))
