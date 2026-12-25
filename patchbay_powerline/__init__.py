@@ -142,6 +142,21 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
 
     adapter_names = set(names.values())
 
+    # An explicit Settings cable on the far adapter's Ethernet port wins; do
+    # not add a competing powerline link on the same port.
+    far_adapter = next(
+        (a for a in payload.get("adapters") or []
+         if isinstance(a, dict) and _mac(a.get("mac")) == far), {})
+    far_ports = _eth_ports(far_adapter)
+    if len(far_ports) == 1:
+        declared = conn.execute(
+            "SELECT 1 FROM links WHERE source = 'declared' AND "
+            "((a_device = ? AND a_interface = ?) OR "
+            " (b_device = ? AND b_interface = ?)) LIMIT 1",
+            (names[far], far_ports[0], names[far], far_ports[0])).fetchone()
+        if declared:
+            return None
+
     def fdb_ports(mac: str) -> set[tuple[str, str]]:
         return {
             (r["device"], r["interface"])
@@ -151,14 +166,55 @@ def _auto_placement(conn: sqlite3.Connection, payload: dict,
             if r["device"] and r["interface"] and r["device"] not in adapter_names
         }
 
+    def port_score(port: tuple[str, str]) -> tuple[int, int, int, int]:
+        """Prefer an up, access-side, physical port over an uplink/trunk.
+
+        Adapter management MACs are often learned both on the access port and
+        on the upstream switch/hypervisor bridge, so a unique FDB port is not
+        enough. AP/switch/unmanaged-switch ports rank above hosts and
+        firewalls; ports with fewer stated links and a known physical port
+        kind win. Equal best scores are ambiguous and place nothing.
+        """
+        dev, iface = port
+        row = conn.execute(
+            "SELECT d.role, i.port_kind, i.oper_status FROM devices d "
+            "LEFT JOIN interfaces i ON i.device_id = d.id AND i.name = ? "
+            "WHERE d.name = ?", (iface, dev)).fetchone()
+        role = str(row["role"] or "") if row else ""
+        port_kind = str(row["port_kind"] or "") if row else ""
+        oper = str(row["oper_status"] or "") if row else ""
+        role_rank = 0 if role in ("ap", "switch", "unmanaged-switch") else (
+            1 if role in ("", "unknown") else 2)
+        down_rank = 1 if oper == "down" else 0
+        stated_links = conn.execute(
+            "SELECT COUNT(*) FROM links WHERE "
+            "source NOT IN ('fdb-inference', 'fdb-uplink') AND "
+            "((a_device = ? AND a_interface = ?) OR "
+            " (b_device = ? AND b_interface = ?))",
+            (dev, iface, dev, iface)).fetchone()[0]
+        kind_rank = 0 if port_kind == "physical" else 1
+        return (down_rank, role_rank, int(stated_links), kind_rank)
+
+    def pick_port(found: set[tuple[str, str]]) -> tuple[str, str] | None:
+        if not found:
+            return None
+        ranked = sorted((port_score(port), port) for port in found)
+        best = ranked[0][0]
+        if sum(1 for score, _ in ranked if score == best) != 1:
+            return None
+        return ranked[0][1]
+
     # the adapter's own management MAC is learned on the port where the PLC
     # segment attaches; prefer it over a host MAC, whose FDB port can move
     # upstream through another bridge
     ports: set[tuple[str, str]] = set()
     for candidate in (far, local, iface_mac):
         found = fdb_ports(candidate)
-        if len(found) == 1:
-            ports = found
+        if not found:
+            continue
+        chosen = pick_port(found)
+        if chosen is not None:
+            ports = {chosen}
             break
     if len(ports) != 1:
         return None
@@ -206,8 +262,6 @@ class PowerlineCollector:
         db.save_raw(conn, source=NAME, endpoint="adapters", payload=payload)
         seen: dict[str, str] = {}
         eth_ports: dict[str, list[str]] = {}
-        bridge_rows: list[dict[str, Any]] = []
-        bridge_unread: list[str] = []
         for adapter in adapters:
             mac = _mac(adapter.get("mac"))
             if not mac:
@@ -258,35 +312,15 @@ class PowerlineCollector:
                     "DELETE FROM interfaces WHERE device_id = ? AND name = ?",
                     (dev_id, old),
                 )
-            switching = adapter.get("switching")
-            if isinstance(switching, dict) and "bridging" in switching:
-                bridged = [m for m in switching.get("bridged_macs") or []
-                           if isinstance(m, str) and m]
-                linked = [p for p in ports if links_state.get(p)]
-                target: str | None = None
-                if len(ports) == 1 and links_state.get(ports[0], True):
-                    target = ports[0]
-                elif len(linked) == 1:
-                    target = linked[0]
-                if target:
-                    for bridged_mac in bridged:
-                        bridge_rows.append({
-                            "device": name,
-                            "interface": target,
-                            "mac": bridged_mac,
-                        })
-            else:
-                bridge_unread.append(name)
 
         # Own rows only: retire forgotten adapters and refresh our links after
         # a successful non-empty adapter listing.
         placement: dict[str, str] | None = None
         if adapters:
             names = set(seen.values())
-            marks = ",".join("?" * len(names))
             gone = [r[0] for r in conn.execute(
-                f"SELECT name FROM devices WHERE source = ? AND name NOT IN ({marks})",
-                (NAME, *sorted(names)))]
+                "SELECT name FROM devices WHERE source = ?", (NAME,))
+                if r[0] not in names]
             for old in gone:
                 conn.execute(
                     "DELETE FROM interfaces WHERE device_id IN "
@@ -343,9 +377,12 @@ class PowerlineCollector:
                 passthroughs.append(
                     (seen[a_mac], a_eth[0], seen[b_mac], b_eth[0]))
         db.save_passthroughs(conn, source=NAME, rows=passthroughs)
+        # CM_BRG_INFO is a flat bridge-wide MAC list, not a switch port's
+        # learned-MAC table. Keep it in the raw payload for diagnostics, but
+        # retire rows earlier versions wrote as fdb evidence: they make
+        # normalize invent unmanaged switches behind the adapter.
         if hasattr(db, "save_mac_table"):
-            db.save_mac_table(conn, source=NAME, rows=bridge_rows,
-                              unread=bridge_unread)
+            db.save_mac_table(conn, source=NAME, rows=[])
 
         summary = f"{len(seen)} adapters, {len(links)} links"
         if adapters and placement:

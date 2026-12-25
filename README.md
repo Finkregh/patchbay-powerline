@@ -21,13 +21,19 @@ The probe serves a JSON snapshot at `GET /adapters` (default
 - Identity: the probe’s `identity` block supplies product model (`model`),
   firmware (`os`), hardware family/type and build metadata; `network` carries
   NID/SNID/TEI/role/CCo/access/neighbor-network membership details; and
-  `switching` carries `CM_BRG_INFO` bridge TEI plus bridged MAC list.
+  `switching` carries `CM_BRG_INFO` bridge TEI plus the bridged MAC list in
+  the raw probe payload only. It is diagnostic, not placed as `fdb`: the
+  list is bridge-wide, not per-port, and writing it as a switch port's MAC
+  table makes normalize invent unmanaged switches behind the adapter. Rows
+  written by older versions are retired on the next poll.
   The `plc` port's `speed_bps` is the slower of `tx_rate` and `rx_rate` when
   both are reported, so slow-link checks use the slower direction.
 - Links: measured pairs as `source="powerline"` links between `plc` interfaces.
   When `auto_place` is enabled, the far-side adapter's single Ethernet port is
-  also linked to the switch port where the probe interface's MAC was learned.
-  A Settings cable wins on its own.
+  also linked to the switch port where the probe/adapter MAC was learned.
+  Candidate ports are scored to prefer an up, access-side physical port over
+  uplinks/trunks; equal best candidates are ambiguous and place nothing. A
+  Settings cable wins on its own and suppresses this link.
 - Pass-throughs: `db.save_passthroughs` gets one row per measured pair where
   both adapters have exactly one peer and one Ethernet port; `[]` when none.
   Adapters with several Ethernet ports are not placed yet.
